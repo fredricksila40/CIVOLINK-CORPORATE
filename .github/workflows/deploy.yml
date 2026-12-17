@@ -1,0 +1,320 @@
+# CIVOLINK Corporate Website — continuous deployment (GitHub Actions)
+#
+# Flow: ci.yml (unchanged) runs on push/PR. When a push to main passes CI,
+# this workflow re-verifies that exact commit, builds an immutable release
+# tarball (tracked files only, vendor installed with --no-dev, payload
+# manifest), then deploys through the established server-side tooling:
+#
+#   /usr/local/bin/civolink-backup.sh            pre-deploy encrypted backup
+#   deploy/deploy-laravel-release.sh              freshness-gated atomic flip,
+#                                                  origin health check,
+#                                                  automatic rollback
+#   deploy/rollback-laravel-release.sh            health-gated manual target
+#   /usr/local/bin/civolink-monitor.sh           post-deploy full gate
+#
+# Scope: only civolink.co.ke (+ www canonical redirect) is ever deployed.
+# The Control Center vhost, its database, and shared/.env are never touched.
+# Deploy scripts and the tarball are transferred from the tested commit —
+# server-side copies are never trusted.
+
+name: corporate-deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: corporate-production-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_HOST: 162.35.37.121
+  RELEASE_USER: root
+  APP_DOMAIN: civolink.co.ke
+  BASE_URL: https://civolink.co.ke
+
+jobs:
+  gate:
+    name: Verify commit (corporate + CMS suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, xml, ctype, json, dom, sqlite3, pdo_sqlite, tokenizer, fileinfo, curl
+          coverage: none
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-php8.5-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-php8.5-composer-
+
+      - name: Install dependencies (with dev — test suite)
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Prepare isolated testing environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate --force
+
+      - name: Run test suites (Unit + Feature, isolated sqlite :memory:, no production credentials)
+        run: php vendor/bin/phpunit
+
+  package:
+    name: Build immutable release artifact
+    needs: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      artifact_sha256: ${{ steps.build.outputs.artifact_sha256 }}
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, xml, ctype, json, dom, sqlite3, pdo_sqlite, tokenizer, fileinfo, curl
+          coverage: none
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-php8.5-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-php8.5-composer-
+
+      - name: Resolve commit id
+        id: meta
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build release tree (tracked files only, production payload)
+        id: build
+        run: |
+          set -euo pipefail
+          SHA="${{ steps.meta.outputs.sha }}"
+          mkdir -p stage/laravel
+          git archive --format=tar "$SHA" | tar -x -C stage/laravel
+          cd stage/laravel
+          # Repository, CI, and static-archive material never ships to production.
+          rm -rf website docs deploy .github
+          rm -f README.md check_content.php summary.txt cor_corpus_inventory.txt .phpunit.result.cache
+          composer install --no-dev --no-interaction --prefer-dist --optimize-autoloader --no-progress
+          # Payload manifest: every shipped file is hashed (as-built parity).
+          find . -type f ! -name MANIFEST.sha256 -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256
+          cd ..
+          tar -czf release.tar.gz laravel
+          sha256sum release.tar.gz > artifact.sha256
+          echo "artifact_sha256=$(cut -d' ' -f1 artifact.sha256)" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Release artifact"
+            echo '```'
+            cat artifact.sha256
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: corporate-release
+          path: stage/release.tar.gz
+          retention-days: 1
+
+  deploy:
+    name: Deploy + verify production
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+    steps:
+      - name: Checkout tested commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: corporate-release
+          path: dist
+
+      - name: Setup SSH credentials
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Pre-deploy backup (encrypted) + capture current release
+        id: pre
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          echo "Running pre-deploy backup..."
+          ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "/usr/local/bin/civolink-backup.sh"
+          PREV=$(ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "readlink -f /var/www/$APP_DOMAIN/current || true")
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+          echo "Previous release: ${PREV:-none}"
+
+      - name: Transfer release + deploy scripts (from tested commit)
+        run: |
+          set -euo pipefail
+          SHA="${{ needs.package.outputs.sha }}"
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          scp "${SSH_OPTS[@]}" "dist/release.tar.gz" "$RELEASE_USER@$RELEASE_HOST:/tmp/corporate-release-$SHA.tar.gz"
+          scp "${SSH_OPTS[@]}" deploy/deploy-laravel-release.sh deploy/rollback-laravel-release.sh "$RELEASE_USER@$RELEASE_HOST:/tmp/"
+
+      - name: Deploy (freshness-gated atomic switch, health check, auto-rollback)
+        id: deploy
+        run: |
+          set -euo pipefail
+          SHA="${{ needs.package.outputs.sha }}"
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "bash /tmp/deploy-laravel-release.sh /tmp/corporate-release-$SHA.tar.gz"
+
+      - name: Post-deploy verification (public HTTPS + routes + server invariants)
+        id: verify
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          ssh_run() { ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "$1"; }
+
+          echo "--- public HTTPS ---"
+          code=$(curl -sS -o /tmp/home.html -w '%{http_code}' --max-time 25 "$BASE_URL/")
+          [ "$code" = "200" ] || { echo "FAIL: $BASE_URL/ = $code (expected 200)"; exit 1; }
+          grep -q "CIVOLINK" /tmp/home.html || { echo "FAIL: apex page missing CIVOLINK marker"; exit 1; }
+          echo "PASS: apex 200 + content marker"
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "https://www.$APP_DOMAIN/")
+          [ "$code" = "301" ] || { echo "FAIL: www = $code (expected 301)"; exit 1; }
+          loc=$(curl -sS -o /dev/null -w '%{redirect_url}' --max-time 25 "https://www.$APP_DOMAIN/")
+          case "$loc" in
+            "$BASE_URL/"|"$BASE_URL") echo "PASS: www 301 canonical -> $BASE_URL/" ;;
+            *) echo "FAIL: www Location = $loc"; exit 1 ;;
+          esac
+
+          code=$(curl -sS -o /tmp/robots.txt -w '%{http_code}' --max-time 25 "$BASE_URL/robots.txt")
+          [ "$code" = "200" ] || { echo "FAIL: robots.txt = $code"; exit 1; }
+          grep -q "Disallow: /privacy-policy" /tmp/robots.txt || { echo "FAIL: robots.txt missing privacy-policy disallow"; exit 1; }
+          grep -q "Disallow: /terms" /tmp/robots.txt || { echo "FAIL: robots.txt missing terms disallow"; exit 1; }
+          echo "PASS: robots.txt 200 + as-built disallow rules"
+
+          code=$(curl -sS -o /tmp/sitemap.xml -w '%{http_code}' --max-time 25 "$BASE_URL/sitemap.xml")
+          [ "$code" = "200" ] || { echo "FAIL: sitemap.xml = $code"; exit 1; }
+          grep -q "<loc>https://$APP_DOMAIN/contact</loc>" /tmp/sitemap.xml || { echo "FAIL: sitemap.xml missing contact url"; exit 1; }
+          echo "PASS: sitemap.xml 200 + route coverage"
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/contact")
+          [ "$code" = "200" ] || { echo "FAIL: /contact = $code (expected 200)"; exit 1; }
+          echo "PASS: /contact 200"
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/admin")
+          [ "$code" = "404" ] || { echo "FAIL: /admin = $code (expected 404 vhost block)"; exit 1; }
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/login")
+          [ "$code" = "404" ] || { echo "FAIL: /login = $code (expected 404 vhost block)"; exit 1; }
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/privacy-policy")
+          [ "$code" = "404" ] || { echo "FAIL: /privacy-policy = $code (expected 404 vhost block)"; exit 1; }
+          echo "PASS: vhost-blocked routes 404"
+
+          echo "--- server invariants ---"
+          ssh_run "nginx -t >/dev/null 2>&1 && echo 'PASS: nginx -t'" || { echo "FAIL: nginx config"; exit 1; }
+          PREV="${{ steps.pre.outputs.prev }}"
+          NEW=$(ssh_run "readlink -f /var/www/$APP_DOMAIN/current")
+          [ -n "$NEW" ] || { echo "FAIL: current symlink unreadable"; exit 1; }
+          [ "$NEW" != "$PREV" ] || { echo "FAIL: current still points at $NEW (no switch)"; exit 1; }
+          base=$(basename "$NEW")
+          echo "$base" | grep -Eq '^[0-9]{8}-[0-9]{6}$' || { echo "FAIL: unexpected release id $base"; exit 1; }
+          ssh_run "[ -f '$NEW/artisan' ] && [ -f '$NEW/MANIFEST.sha256' ] && echo 'PASS: release layout'" || { echo "FAIL: release layout"; exit 1; }
+          echo "PASS: current -> $NEW"
+
+          echo "--- production monitor gate ---"
+          ssh_run "/usr/local/bin/civolink-monitor.sh" || { echo "FAIL: production monitor reported failures"; exit 1; }
+
+          echo "new=$NEW" >> "$GITHUB_OUTPUT"
+
+      - name: Record deployment in server history
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          LINE="$(date -u +%Y-%m-%dT%H:%M:%SZ) github-actions deployed sha=${{ needs.package.outputs.sha }} run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf '%s\n' "$LINE" | ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "cat >> /var/log/civolink-deploy.log"
+
+      - name: Roll back if verification failed
+        if: failure() && steps.deploy.outcome == 'success' && steps.verify.outcome == 'failure'
+        run: |
+          set -uo pipefail
+          SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
+          PREV="${{ steps.pre.outputs.prev }}"
+          BASE=$(basename "$PREV")
+          echo "Verification failed — rolling back to $BASE"
+          ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "bash /tmp/rollback-laravel-release.sh '$BASE'"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/")
+          [ "$code" = "200" ] || { echo "FAIL: apex $code after rollback"; exit 1; }
+          echo "ROLLBACK VERIFIED: apex 200 on $BASE"
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "## Corporate deployment — run $GITHUB_RUN_ID"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| commit | \`${{ needs.package.outputs.sha }}\` |"
+            echo "| artifact sha256 | \`${{ needs.package.outputs.artifact_sha256 }}\` |"
+            echo "| previous release | \`${{ steps.pre.outputs.prev || 'n/a' }}\` |"
+            echo "| new release | \`${{ steps.verify.outputs.new || 'n/a' }}\` |"
+            echo "| job status | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ job.status }}" != "success" ]; then
+            {
+              echo ""
+              echo "### Server deploy log (tail)"
+              echo '```'
+              ssh -i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes \
+                "$RELEASE_USER@$RELEASE_HOST" "tail -n 30 /var/log/civolink-deploy.log" 2>/dev/null || echo "(log unavailable)"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
