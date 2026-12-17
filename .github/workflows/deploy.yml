@@ -219,10 +219,15 @@ jobs:
           SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
           ssh_run() { ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "$1"; }
 
-          echo "--- public HTTPS ---"
-          code=$(curl -sS -o /tmp/home.html -w '%{http_code}' --max-time 25 "$BASE_URL/")
+          # Public HTTPS assertions execute on the server through the Cloudflare
+          # edge: GitHub runner egress is challenged with HTTP 403 by the edge,
+          # while the origin host traverses the same public path the monitor uses.
+          echo "--- public HTTPS (from origin host, through Cloudflare) ---"
+          ssh_run "APP_DOMAIN='$APP_DOMAIN' BASE_URL='$BASE_URL' bash -s" <<'REMOTE'
+          set -euo pipefail
+          code=$(curl -sS -o /tmp/wf-home.html -w '%{http_code}' --max-time 25 "$BASE_URL/")
           [ "$code" = "200" ] || { echo "FAIL: $BASE_URL/ = $code (expected 200)"; exit 1; }
-          grep -q "CIVOLINK" /tmp/home.html || { echo "FAIL: apex page missing CIVOLINK marker"; exit 1; }
+          grep -q "CIVOLINK" /tmp/wf-home.html || { echo "FAIL: apex page missing CIVOLINK marker"; exit 1; }
           echo "PASS: apex 200 + content marker"
 
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "https://www.$APP_DOMAIN/")
@@ -233,15 +238,15 @@ jobs:
             *) echo "FAIL: www Location = $loc"; exit 1 ;;
           esac
 
-          code=$(curl -sS -o /tmp/robots.txt -w '%{http_code}' --max-time 25 "$BASE_URL/robots.txt")
+          code=$(curl -sS -o /tmp/wf-robots.txt -w '%{http_code}' --max-time 25 "$BASE_URL/robots.txt")
           [ "$code" = "200" ] || { echo "FAIL: robots.txt = $code"; exit 1; }
-          grep -q "Disallow: /privacy-policy" /tmp/robots.txt || { echo "FAIL: robots.txt missing privacy-policy disallow"; exit 1; }
-          grep -q "Disallow: /terms" /tmp/robots.txt || { echo "FAIL: robots.txt missing terms disallow"; exit 1; }
+          grep -q "Disallow: /privacy-policy" /tmp/wf-robots.txt || { echo "FAIL: robots.txt missing privacy-policy disallow"; exit 1; }
+          grep -q "Disallow: /terms" /tmp/wf-robots.txt || { echo "FAIL: robots.txt missing terms disallow"; exit 1; }
           echo "PASS: robots.txt 200 + as-built disallow rules"
 
-          code=$(curl -sS -o /tmp/sitemap.xml -w '%{http_code}' --max-time 25 "$BASE_URL/sitemap.xml")
+          code=$(curl -sS -o /tmp/wf-sitemap.xml -w '%{http_code}' --max-time 25 "$BASE_URL/sitemap.xml")
           [ "$code" = "200" ] || { echo "FAIL: sitemap.xml = $code"; exit 1; }
-          grep -q "<loc>https://$APP_DOMAIN/contact</loc>" /tmp/sitemap.xml || { echo "FAIL: sitemap.xml missing contact url"; exit 1; }
+          grep -q "<loc>https://$APP_DOMAIN/contact</loc>" /tmp/wf-sitemap.xml || { echo "FAIL: sitemap.xml missing contact url"; exit 1; }
           echo "PASS: sitemap.xml 200 + route coverage"
 
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/contact")
@@ -255,6 +260,7 @@ jobs:
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/privacy-policy")
           [ "$code" = "404" ] || { echo "FAIL: /privacy-policy = $code (expected 404 vhost block)"; exit 1; }
           echo "PASS: vhost-blocked routes 404"
+          REMOTE
 
           echo "--- server invariants ---"
           ssh_run "nginx -t >/dev/null 2>&1 && echo 'PASS: nginx -t'" || { echo "FAIL: nginx config"; exit 1; }
@@ -284,15 +290,18 @@ jobs:
       - name: Roll back if verification failed
         if: failure() && steps.deploy.outcome == 'success' && steps.verify.outcome == 'failure'
         run: |
-          set -uo pipefail
+          set -euo pipefail
           SSH_OPTS=(-i "$HOME/.ssh/deploy_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes)
           PREV="${{ steps.pre.outputs.prev }}"
           BASE=$(basename "$PREV")
           echo "Verification failed — rolling back to $BASE"
           ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "bash /tmp/rollback-laravel-release.sh '$BASE'"
+          ssh "${SSH_OPTS[@]}" "$RELEASE_USER@$RELEASE_HOST" "BASE='$BASE' BASE_URL='$BASE_URL' bash -s" <<'REMOTE'
+          set -euo pipefail
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$BASE_URL/")
           [ "$code" = "200" ] || { echo "FAIL: apex $code after rollback"; exit 1; }
           echo "ROLLBACK VERIFIED: apex 200 on $BASE"
+          REMOTE
 
       - name: Deployment summary
         if: always()
