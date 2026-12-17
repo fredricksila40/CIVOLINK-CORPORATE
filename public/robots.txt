@@ -1,0 +1,16 @@
+# CIVOLINK Corporate Website robots.txt
+# Generated per CORPORATE_WEBSITE_TARGET_ARCHITECTURE.md
+
+User-agent: *
+Allow: /
+
+# Sitemap
+Sitemap: https://civolink.co.ke/sitemap.xml
+
+# Disallow administration and internal paths
+Disallow: /admin/
+Disallow: /login/
+Disallow: /dashboard/
+
+# Crawl delay
+Crawl-delay: 10
